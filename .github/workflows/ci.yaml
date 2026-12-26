@@ -73,6 +73,3 @@ jobs:
             coverage.xml
           retention-days: 7
           if-no-files-found: warn
-git status --short
-git diff --check
-git diff -- .github/workflows/ci.yml
