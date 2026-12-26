@@ -13,22 +13,118 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  basic-check:
-    name: Basic CI Verification
+  quality-and-tests:
+    name: Code Quality and Automated Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Verify runner
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
         run: |
-          echo "GitHub Actions is working!"
-          echo "Repository: $GITHUB_REPOSITORY"
-          echo "Branch: $GITHUB_REF_NAME"
-          echo "Operating system: $RUNNER_OS"
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements-dev.txt
 
-      - name: List repository files
-        run: ls -la
+      - name: Check dependency consistency
+        run: python -m pip check
+
+      - name: Run Ruff lint checks
+        run: python -m ruff check .
+
+      - name: Run Ruff formatting checks
+        run: python -m ruff format --check .
+
+      - name: Run automated tests and coverage
+        run: |
+          python -m pytest \
+            --junitxml=test-results.xml \
+            --cov=config \
+            --cov=ingest \
+            --cov=rag \
+            --cov=app \
+            --cov-report=term-missing \
+            --cov-report=xml \
+            --cov-fail-under=80
+
+      - name: Upload test and coverage reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-and-coverage-reports
+          path: |
+            test-results.xml
+            coverage.xml
+          retention-days: 7
+          if-no-files-found: warn
+
+  docker-build:
+    name: Docker Build and Health Verification
+    needs: quality-and-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Verify Docker environment
+        run: |
+          docker --version
+          docker compose version
+
+      - name: Validate Docker Compose configuration
+        run: docker compose config --quiet
+
+      - name: Build Docker image
+        run: docker build -t local-rag-chatbot:ci .
+
+      - name: Verify container user
+        run: |
+          docker run --rm --entrypoint sh local-rag-chatbot:ci \
+            -c 'test "$(id -u)" -ne 0'
+
+      - name: Start application container
+        run: |
+          docker run -d \
+            --name rag-ci \
+            -p 127.0.0.1:8501:8501 \
+            local-rag-chatbot:ci
+
+      - name: Verify application health
+        run: |
+          for i in $(seq 1 30); do
+            if curl --fail --silent --max-time 5 \
+              http://localhost:8501/_stcore/health; then
+              echo "Application is healthy"
+              exit 0
+            fi
+            echo "Waiting for application..."
+            sleep 5
+          done
+          echo "Application health check failed"
+          exit 1
+
+      - name: Display container logs on failure
+        if: failure()
+        run: docker logs rag-ci || true
+
+      - name: Clean up container
+        if: always()
+        run: docker rm -f rag-ci || true
