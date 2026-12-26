@@ -1,0 +1,14 @@
+services:
+  app:
+    image: ${RAG_IMAGE:-ghcr.io/bjsruthi/local-rag-chatbot:latest}
+    build: !reset null
+    pull_policy: always
+
+  ingest:
+    image: ${RAG_IMAGE:-ghcr.io/bjsruthi/local-rag-chatbot:latest}
+    pull_policy: always
+
+  ollama:
+    environment:
+      OLLAMA_CONTEXT_LENGTH:
+      OLLAMA_KEEP_ALIVE:
