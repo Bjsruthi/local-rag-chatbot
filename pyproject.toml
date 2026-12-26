@@ -1,0 +1,36 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "--strict-markers -m 'not local_model'"
+markers = [
+    "unit: isolated logic",
+    "integration: local storage and document processing",
+    "ui: Streamlit AppTest",
+    "local_model: requires explicitly selected local models",
+]
+
+[tool.coverage.run]
+source = ["config", "ingest", "rag", "app"]
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+src = ["."]
+include = ["*.py", "*.pyi", "pyproject.toml"]
+extend-exclude = [
+    "venv", ".venv", "env", "data", "db", ".rag-index-*",
+    "__pycache__", ".pytest_cache", ".ruff_cache", "htmlcov", "build", "dist",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+# Leave wrapping to the formatter so long prompts and UI strings stay intact.
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

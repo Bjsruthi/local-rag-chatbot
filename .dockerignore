@@ -1,0 +1,8 @@
+# Deny everything except the runtime sources and dependency list.
+**
+!requirements.txt
+!app.py
+!config.py
+!ingest.py
+!rag.py
+!container_entry.py
