@@ -22,3 +22,12 @@ dist/
 *.egg-info/
 *.tmp
 *.bak
+!.env.example
+*.pdf
+*.[pP][dD][fF]
+.pytest_cache/
+.ruff_cache/
+.coverage*
+coverage.xml
+htmlcov/
+.rag-index-*/

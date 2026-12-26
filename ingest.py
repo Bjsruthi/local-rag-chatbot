@@ -1,43 +1,46 @@
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_ollama import OllamaEmbeddings
-from langchain_chroma import Chroma
+import argparse
+import json
+import logging
+import tempfile
+import time
+from pathlib import Path
 
-import os
-import pickle
-
-DATA_FOLDER = "data"
-
-DB_FOLDER = "db"
-
-CHUNKS_PATH = os.path.join(DB_FOLDER, "chunks.pkl")
-
-EMBEDDING_MODEL = "nomic-embed-text"
+from config import load_settings
 
 
-def load_documents():
+def load_documents(data_folder=None, loader_factory=None):
+    folder = (
+        Path(data_folder) if data_folder is not None else load_settings().data_folder
+    )
+    if loader_factory is None:
+        from langchain_community.document_loaders import PyPDFLoader
+
+        loader_factory = PyPDFLoader
     documents = []
 
-    if not os.path.isdir(DATA_FOLDER):
+    if not folder.is_dir():
         raise FileNotFoundError(
-            f"Data folder '{DATA_FOLDER}' does not exist. "
+            f"Data folder '{folder}' does not exist. "
             f"Create it and add PDF files before running ingest."
         )
 
-    pdf_files = sorted(f for f in os.listdir(DATA_FOLDER) if f.endswith(".pdf"))
+    pdf_files = sorted(
+        f.name for f in folder.iterdir() if f.is_file() and f.suffix.lower() == ".pdf"
+    )
 
     if not pdf_files:
         raise ValueError(
-            f"No PDF files found in '{DATA_FOLDER}'. Add at least one PDF and try again."
+            f"No PDF files found in '{folder}'. Add at least one PDF and try again."
         )
 
     for file in pdf_files:
-        path = os.path.join(DATA_FOLDER, file)
+        path = str(folder / file)
         try:
-            loader = PyPDFLoader(path)
+            loader = loader_factory(path)
             documents.extend(loader.load())
             print(f"  ✓ Loaded {file}")
         except Exception as e:
+            logging.getLogger(__name__).debug("PDF loading failed", exc_info=True)
             print(f"  ⚠️ Skipping {file} (failed to load): {e}")
 
     if not documents:
@@ -49,69 +52,78 @@ def load_documents():
     return documents
 
 
-def split_documents(documents):
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=500,
-        chunk_overlap=100
-    )
+def split_documents(documents, settings=None):
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
 
+    cfg = settings or load_settings()
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=cfg.chunk_size, chunk_overlap=cfg.chunk_overlap
+    )
     return splitter.split_documents(documents)
 
 
-def create_vector_db(chunks):
+def save_chunks_for_bm25(chunks, directory):
+    with (Path(directory) / "chunks.jsonl").open("x", encoding="utf-8") as out:
+        for doc in chunks:
+            record = {"page_content": doc.page_content, "metadata": doc.metadata}
+            out.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
 
-    os.makedirs(DB_FOLDER, exist_ok=True)
 
-    try:
+def create_vector_db(chunks, settings=None, *, embeddings=None, rebuild=False):
+    """Publish a complete new index. Existing generations are never modified."""
+    cfg = settings or load_settings()
+    if not chunks or not any(doc.page_content.strip() for doc in chunks):
+        raise ValueError("No extractable text found in PDFs.")
+    root = cfg.db_folder
+    root.mkdir(parents=True, exist_ok=True)
+    if any(root.iterdir()) and not rebuild:
+        raise ValueError(
+            "Database folder is not empty. Use python ingest.py --rebuild "
+            "to create a separate index and retain existing files."
+        )
+
+    from langchain_chroma import Chroma
+
+    if embeddings is None:
+        from langchain_ollama import OllamaEmbeddings
+
         embeddings = OllamaEmbeddings(
-            model=EMBEDDING_MODEL
+            model=cfg.embedding_model, base_url=cfg.ollama_base_url
         )
 
-        Chroma.from_documents(
-            documents=chunks,
-            embedding=embeddings,
-            persist_directory=DB_FOLDER
-        )
-    except Exception as e:
-        raise RuntimeError(
-            f"Failed to create vector database. Is Ollama running and is the "
-            f"'{EMBEDDING_MODEL}' model pulled? (ollama pull {EMBEDDING_MODEL})\n"
-            f"Original error: {e}"
-        )
-
-
-def save_chunks_for_bm25(chunks):
-    """
-    Persist the raw chunk objects to disk so rag.py can build a BM25
-    keyword-search index at query time without re-parsing the PDFs.
-    """
-    os.makedirs(DB_FOLDER, exist_ok=True)
-    with open(CHUNKS_PATH, "wb") as f:
-        pickle.dump(chunks, f)
+    directory = Path(tempfile.mkdtemp(prefix=".rag-index-", dir=root))
+    save_chunks_for_bm25(chunks, directory)
+    store = Chroma.from_documents(
+        documents=chunks, embedding=embeddings, persist_directory=str(directory)
+    )
+    if len(store.get(include=[])["ids"]) != len(chunks):
+        raise RuntimeError("Incomplete vector index")
+    manifest = {"embedding_model": cfg.embedding_model, "count": len(chunks)}
+    pending = directory / "pending.json"
+    pending.write_text(json.dumps(manifest), encoding="utf-8")
+    pending.rename(directory / f"ready-{time.time_ns()}.json")
+    return directory
 
 
 def main():
-
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Build a fresh index alongside existing data",
+    )
+    args = parser.parse_args()
     try:
-        print("Loading PDFs...")
-        documents = load_documents()
+        cfg = load_settings()
+        documents = load_documents(cfg.data_folder)
         print(f"Loaded {len(documents)} pages")
-
-        print("Splitting documents...")
-        chunks = split_documents(documents)
+        chunks = split_documents(documents, cfg)
         print(f"Created {len(chunks)} chunks")
-
-        print("Generating embeddings...")
-        create_vector_db(chunks)
-
-        print("Saving chunks for BM25 keyword index...")
-        save_chunks_for_bm25(chunks)
-
-        print("\nDatabase created successfully!")
-
-    except (FileNotFoundError, ValueError, RuntimeError) as e:
-        print(f"\n❌ Ingestion failed: {e}")
-        raise SystemExit(1)
+        directory = create_vector_db(chunks, cfg, rebuild=args.rebuild)
+        print(f"Database created successfully in {directory}")
+    except Exception as exc:
+        print(f"Ingestion failed: {exc}")
+        raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":
